@@ -220,7 +220,7 @@ TimeValueLayer::getPropertyRangeAndValue(const PropertyName &name,
     } else if (name == "Plot Type") {
 
         if (min) *min = 0;
-        if (max) *max = 7;
+        if (max) *max = 8;
         if (deflt) *deflt = int(PlotConnectedPoints);
         
         val = int(m_plotStyle);
@@ -288,6 +288,7 @@ TimeValueLayer::getPropertyValueLabel(const PropertyName &name,
         case 5: return tr("Segmentation");
         case 6: return tr("Discrete Curves");
         case 7: return tr("Cubic Hermite");
+        case 8: return tr("Stepped");
         }
     } else if (name == "Vertical Scale") {
         switch (value) {
@@ -398,7 +399,8 @@ TimeValueLayer::isLayerScrollable(const LayerGeometryProvider *v) const
     if (m_plotStyle == PlotLines ||
         m_plotStyle == PlotCurve ||
         m_plotStyle == PlotDiscreteCurves ||
-        m_plotStyle == PlotCubicHermite) return true;
+        m_plotStyle == PlotCubicHermite ||
+        m_plotStyle == PlotStepped) return true;
 
     QPoint discard;
     return !v->shouldIlluminateLocalFeatures(this, discard);
@@ -1055,6 +1057,81 @@ TimeValueLayer::paint(LayerGeometryProvider *v, QPainter &paint, QRect rect) con
         paint.restore();
         // looks like save/restore doesn't deal with this:
         paint.setRenderHint(QPainter::Antialiasing, false);
+        return;
+    }
+
+    // PlotStepped renders the engine's step (sample-and-hold) interpolation:
+    // each breakpoint's value is held constant until the next breakpoint, then
+    // jumps vertically (see envelope.py / envelope_interpolation.py, type
+    // 'step', in PythonGranularEngine). Until now SV connected step breakpoints
+    // with straight ramps, so the on-screen line contradicted the rendered
+    // sound. Like PlotCubicHermite this branch draws from *all* model events
+    // (not just the visible window) so the staircase does not shift while
+    // scrolling, and runs before the visible-window emptiness check so a step
+    // spanning two off-screen breakpoints is still drawn. Each value is mapped
+    // through yCoordScale, so it is correct on a logarithmic vertical scale too.
+    // The derivative display (m_derivative) is intentionally not applied here.
+    if (m_plotStyle == PlotStepped) {
+
+        EventVector allEvents = model->getAllEvents();
+        if (allEvents.empty()) return;
+
+        int w = v->getXForFrame(frame0 + model->getResolution()) -
+                v->getXForFrame(frame0);
+        if (w < 1) w = 1;
+
+        paint.save();
+
+        // Zero / origin reference line, as in the other non-segmentation styles
+        int originY = yCoordScale.getCoordForValueRounded(v, 0.f);
+        if (originY > 0 && originY < v->getPaintHeight()) {
+            paint.save();
+            paint.setPen(getPartialShades(v)[1]);
+            paint.drawLine(x0, originY, x1, originY);
+            paint.restore();
+        }
+
+        if (allEvents.size() == 1) {
+
+            // Single point: small rectangle marker, like the other styles
+            const Event &e = *allEvents.begin();
+            int x = v->getXForFrame(e.getFrame());
+            int y = yCoordScale.getCoordForValueRounded(v, e.getValue());
+            QColor brushColour(getBaseQColor());
+            brushColour.setAlpha(80);
+            paint.setPen(v->scalePen(QPen(getBaseQColor())));
+            paint.setBrush(brushColour);
+            paint.drawRect(x, y - 1, w, 2);
+
+        } else {
+
+            // Staircase: hold each value to the next breakpoint, then jump.
+            // Horizontal/vertical segments only, so no antialiasing is needed
+            // (it stays off, as set at the top of paint()) and the steps render
+            // crisp. Rounded coordinates keep the holds pixel-aligned.
+            QPainterPath staircase;
+            bool started = false;
+            int prevY = 0;
+
+            for (const auto &e : allEvents) {
+                int x = v->getXForFrame(e.getFrame());
+                int y = yCoordScale.getCoordForValueRounded(v, e.getValue());
+                if (!started) {
+                    staircase.moveTo(x, y);
+                    started = true;
+                } else {
+                    staircase.lineTo(x, prevY); // hold previous value
+                    staircase.lineTo(x, y);     // vertical jump to new value
+                }
+                prevY = y;
+            }
+
+            paint.setPen(v->scalePen(QPen(getBaseQColor())));
+            paint.setBrush(Qt::NoBrush);
+            paint.drawPath(staircase);
+        }
+
+        paint.restore();
         return;
     }
 
