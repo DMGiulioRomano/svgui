@@ -100,7 +100,8 @@ public:
         PlotCurve,
         PlotSegmentation,
         PlotDiscreteCurves,
-        PlotCubicHermite
+        PlotCubicHermite,
+        PlotStepped
     };
 
     void setPlotStyle(PlotStyle style);
