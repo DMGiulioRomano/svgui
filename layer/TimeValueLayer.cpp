@@ -220,7 +220,7 @@ TimeValueLayer::getPropertyRangeAndValue(const PropertyName &name,
     } else if (name == "Plot Type") {
 
         if (min) *min = 0;
-        if (max) *max = 8;
+        if (max) *max = 9;
         if (deflt) *deflt = int(PlotConnectedPoints);
         
         val = int(m_plotStyle);
@@ -289,6 +289,7 @@ TimeValueLayer::getPropertyValueLabel(const PropertyName &name,
         case 6: return tr("Discrete Curves");
         case 7: return tr("Cubic Hermite");
         case 8: return tr("Stepped");
+        case 9: return tr("Per-Breakpoint");
         }
     } else if (name == "Vertical Scale") {
         switch (value) {
@@ -400,7 +401,8 @@ TimeValueLayer::isLayerScrollable(const LayerGeometryProvider *v) const
         m_plotStyle == PlotCurve ||
         m_plotStyle == PlotDiscreteCurves ||
         m_plotStyle == PlotCubicHermite ||
-        m_plotStyle == PlotStepped) return true;
+        m_plotStyle == PlotStepped ||
+        m_plotStyle == PlotPerBreakpoint) return true;
 
     QPoint discard;
     return !v->shouldIlluminateLocalFeatures(this, discard);
@@ -931,6 +933,23 @@ double cubicHermite(double t,
          + (-2*s3 + 3*s2)*v1   + (s3 - s2)*h*m1;
 }
 
+// Interpolation named by a breakpoint's label, for PlotPerBreakpoint. The
+// engine's per-point envelope syntax ([t, v, type] in envelope.py,
+// PythonGranularEngine) attaches the type to the segment *starting* at that
+// point; valid types there are linear, step and cubic, with linear as the
+// default — unknown or empty labels fall back to linear here for the same
+// reason.
+enum class SegmentInterpolation { Linear, Step, Cubic };
+
+SegmentInterpolation
+segmentInterpolationForLabel(QString label)
+{
+    QString s = label.trimmed().toLower();
+    if (s == "step") return SegmentInterpolation::Step;
+    if (s == "cubic") return SegmentInterpolation::Cubic;
+    return SegmentInterpolation::Linear;
+}
+
 } // namespace
 
 void
@@ -1132,6 +1151,146 @@ TimeValueLayer::paint(LayerGeometryProvider *v, QPainter &paint, QRect rect) con
         }
 
         paint.restore();
+        return;
+    }
+
+    // PlotPerBreakpoint renders a mixed-interpolation envelope: each
+    // breakpoint's label names the interpolation of the segment that starts
+    // at that breakpoint ("linear", "step" or "cubic"; anything else falls
+    // back to linear). This matches the engine's per-point [t, v, type]
+    // envelope syntax (envelope.py in PythonGranularEngine): the type on the
+    // last point has no following segment, so it has no effect here either,
+    // and cubic segments take their endpoint tangents from the
+    // Fritsch-Carlson pass over *all* model events, exactly as the engine
+    // does — so the drawn curve matches the rendered sound and does not
+    // change shape while scrolling. Like PlotCubicHermite and PlotStepped
+    // this branch runs before the visible-window emptiness check so a
+    // segment spanning two off-screen breakpoints is still drawn, and every
+    // value goes through yCoordScale so it is correct on a logarithmic
+    // vertical scale too. The derivative display (m_derivative) is
+    // intentionally not applied here.
+    if (m_plotStyle == PlotPerBreakpoint) {
+
+        EventVector allEvents = model->getAllEvents();
+        if (allEvents.empty()) return;
+
+        std::vector<std::pair<double, double>> pts;
+        std::vector<SegmentInterpolation> interps;
+        pts.reserve(allEvents.size());
+        interps.reserve(allEvents.size());
+        for (const auto &e : allEvents) {
+            pts.push_back({ double(e.getFrame()), double(e.getValue()) });
+            interps.push_back(segmentInterpolationForLabel(e.getLabel()));
+        }
+        size_t n = pts.size();
+
+        int w = v->getXForFrame(frame0 + model->getResolution()) -
+                v->getXForFrame(frame0);
+        if (w < 1) w = 1;
+
+        paint.save();
+
+        // Zero / origin reference line, as in the other non-segmentation styles
+        int originY = yCoordScale.getCoordForValueRounded(v, 0.f);
+        if (originY > 0 && originY < v->getPaintHeight()) {
+            paint.save();
+            paint.setPen(getPartialShades(v)[1]);
+            paint.drawLine(x0, originY, x1, originY);
+            paint.restore();
+        }
+
+        if (n == 1) {
+
+            // Single point: small rectangle marker, like the other styles
+            int x = v->getXForFrame(sv_frame_t(llround(pts[0].first)));
+            int y = yCoordScale.getCoordForValueRounded(v, pts[0].second);
+            QColor brushColour(getBaseQColor());
+            brushColour.setAlpha(80);
+            paint.setPen(v->scalePen(QPen(getBaseQColor())));
+            paint.setBrush(brushColour);
+            paint.drawRect(x, y - 1, w, 2);
+
+        } else {
+
+            std::vector<double> tangents = computeFritschCarlsonTangents(pts);
+
+            int gx0 = std::max
+                (x0, v->getXForFrame(sv_frame_t(llround(pts.front().first))));
+            int gx1 = std::min
+                (x1, v->getXForFrame(sv_frame_t(llround(pts.back().first))));
+
+            QPainterPath curve;
+            bool started = false;
+
+            auto extendTo = [&](double px, double py) {
+                if (!started) { curve.moveTo(px, py); started = true; }
+                else          { curve.lineTo(px, py); }
+            };
+
+            for (size_t i = 0; i + 1 < n; ++i) {
+
+                double t0 = pts[i].first,   v0 = pts[i].second;
+                double t1 = pts[i+1].first, v1 = pts[i+1].second;
+
+                int sx = v->getXForFrame(sv_frame_t(llround(t0)));
+                int ex = v->getXForFrame(sv_frame_t(llround(t1)));
+                if (ex < gx0 || sx > gx1) continue;
+
+                // Clip each segment to the paint region; adjacent segments
+                // share their breakpoints, so path continuity (including the
+                // vertical jump after a step hold) emerges from consecutive
+                // extendTo calls.
+                int cs = std::max(sx, gx0);
+                int ce = std::min(ex, gx1);
+                if (ce < cs) continue;
+
+                switch (interps[i]) {
+
+                case SegmentInterpolation::Step: {
+                    double y = yCoordScale.getCoordForValue(v, v0);
+                    extendTo(cs, y);
+                    extendTo(ce, y);   // hold to the next breakpoint
+                    if (ce == ex) {    // jump only if the breakpoint is visible
+                        extendTo(ex, yCoordScale.getCoordForValue(v, v1));
+                    }
+                    break;
+                }
+
+                case SegmentInterpolation::Cubic: {
+                    for (int px = cs; px <= ce; ++px) {
+                        double tf = double(v->getFrameForX(px));
+                        double value = cubicHermite
+                            (tf, t0, v0, tangents[i], t1, v1, tangents[i+1]);
+                        extendTo(px, yCoordScale.getCoordForValue(v, value));
+                    }
+                    break;
+                }
+
+                case SegmentInterpolation::Linear:
+                default: {
+                    auto valueAt = [&](int px) {
+                        double tf = double(v->getFrameForX(px));
+                        double alpha = (t1 > t0) ? (tf - t0) / (t1 - t0) : 0.0;
+                        if (alpha < 0.0) alpha = 0.0;
+                        if (alpha > 1.0) alpha = 1.0;
+                        return v0 + alpha * (v1 - v0);
+                    };
+                    extendTo(cs, yCoordScale.getCoordForValue(v, valueAt(cs)));
+                    extendTo(ce, yCoordScale.getCoordForValue(v, valueAt(ce)));
+                    break;
+                }
+                }
+            }
+
+            paint.setPen(v->scalePen(QPen(getBaseQColor())));
+            paint.setBrush(Qt::NoBrush);
+            paint.setRenderHint(QPainter::Antialiasing, true);
+            paint.drawPath(curve);
+        }
+
+        paint.restore();
+        // looks like save/restore doesn't deal with this:
+        paint.setRenderHint(QPainter::Antialiasing, false);
         return;
     }
 
